@@ -60,6 +60,7 @@ function Invoke-BrieflarkInstall {
 
     # ---- 상태 --------------------------------------------------------------------------------------------------------
     $savedErrorAction = $ErrorActionPreference
+    $savedProgress = $ProgressPreference
     $savedEncoding = $null
     $savedPath = $env:Path
     $savedSetupLauncher = $env:BRIEFLARK_SETUP_LAUNCHER
@@ -239,10 +240,7 @@ function Invoke-BrieflarkInstall {
             if (-not $done) { Log "curl.exe 실패 ($Name): $($download.Code) $($download.Text)" }
         }
         if (-not $done) {
-            $savedProgress = $ProgressPreference
-            $ProgressPreference = 'SilentlyContinue'
-            try { Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $target -TimeoutSec 1200 }
-            finally { $ProgressPreference = $savedProgress }
+            Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $target -TimeoutSec 1200
         }
         $actual = Get-FileSha256 $target
         if ($actual -ne $Sha256.ToLowerInvariant()) {
@@ -255,7 +253,9 @@ function Invoke-BrieflarkInstall {
 
     function Expand-VerifiedZip([string]$Zip, [string]$Name) {
         $folder = Join-Path (New-WorkFolder) ($Name + '-files')
-        Expand-Archive -LiteralPath $Zip -DestinationPath $folder -Force
+        # Expand-Archive는 진행 상자를 끌 수 없다(위 설명). 새 임시 폴더라 겹칠 파일이 없다.
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::ExtractToDirectory($Zip, $folder)
         return $folder
     }
 
@@ -283,8 +283,16 @@ function Invoke-BrieflarkInstall {
         return ($set | Sort-Object) -join "`n"
     }
 
+    function Say-InstallProgress([string]$Name) {
+        $number = [Array]::IndexOf($missing, $Name) + 1
+        Say "  ($number/$($missing.Count)) $Name 설치하는 중…"
+    }
+
     # ---- 본체 --------------------------------------------------------------------------------------------------------
+    # 파란 진행 상자는 기본 콘솔에서 한글을 겹쳐 그린다(2026-12-04 A9 실측). 이 함수의 지역 설정이라 Invoke-WebRequest 같은 cmdlet에만 닿는다 —
+    # 모듈 함수 Expand-Archive는 전역 설정만 보므로 쓰지 않고(.NET ZipFile로 푼다), 자식 PowerShell에는 명령 앞에 따로 건다.
     try {
+        $ProgressPreference = 'SilentlyContinue'
         try {
             $savedEncoding = [Console]::OutputEncoding
             [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
@@ -357,7 +365,7 @@ function Invoke-BrieflarkInstall {
                 Say 'Git 설치에 관리자 허용 창이 뜰 수 있어요.'
                 if (Find-Program 'winget' @()) { Say 'Enter를 누르면 winget과 Git 사용 약관에도 동의해요.' }
             }
-            Confirm-Enter 'Enter를 누르면 시작해요.'
+            Confirm-Enter 'Enter를 누르면 시작해요'
             Say '설치하는 중이에요…'
         } else {
             Say 'GitHub 로그인을 쓰도록 git 설정에 한 줄을 더해요.'
@@ -368,6 +376,7 @@ function Invoke-BrieflarkInstall {
         if ($git) {
             Log "  이미 있어요: Git $($git.Version) (건너뜀)"
         } else {
+            Say-InstallProgress 'Git'
             $wingetPath = Find-Program 'winget' @()
             if ($wingetPath) {
 
@@ -411,7 +420,7 @@ function Invoke-BrieflarkInstall {
         if ($uvVersionFound -and $uvVersionFound -ge $MinUv) {
             Log "  이미 있어요: uv $uvVersionFound (건너뜀)"
         } else {
-
+            Say-InstallProgress 'uv'
             $zip = Get-VerifiedFile $UvUrl $UvSha256 "uv-$UvVersion-x86_64-pc-windows-msvc.zip"
             $files = Expand-VerifiedZip $zip 'uv'
             foreach ($name in 'uv.exe', 'uvx.exe', 'uvw.exe') {
@@ -432,7 +441,7 @@ function Invoke-BrieflarkInstall {
         if ($bunVersionFound) {
             Log "  이미 있어요: bun $bunVersionFound (건너뜀)"
         } else {
-
+            Say-InstallProgress 'bun'
             $zip = Get-VerifiedFile $BunUrl $BunSha256 "bun-$BunVersion-windows-x64.zip"
             $files = Expand-VerifiedZip $zip 'bun'
             $source = Join-Path $files 'bun-windows-x64\bun.exe'
@@ -454,7 +463,7 @@ function Invoke-BrieflarkInstall {
         if ($nodeVersionFound -and $nodeVersionFound -ge $MinNode) {
             Log "  이미 있어요: Node.js $nodeVersionFound (건너뜀)"
         } else {
-
+            Say-InstallProgress 'Node.js'
             $zip = Get-VerifiedFile $NodeUrl $NodeSha256 "node-v$NodeVersion-win-x64.zip"
             $files = Expand-VerifiedZip $zip 'node'
             $source = Join-Path $files "node-v$NodeVersion-win-x64"
@@ -478,10 +487,10 @@ function Invoke-BrieflarkInstall {
         if ($claudePath) {
             Log '  이미 있어요: Claude Code (건너뜀)'
         } else {
-
+            Say-InstallProgress 'Claude Code'
             Log '    진행 표시가 없어요. 1~2분 기다려 주세요.'
             $powershell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
-            $command = "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; irm $ClaudeInstallUrl | iex"
+            $command = "`$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; irm $ClaudeInstallUrl | iex"
             $answer = Invoke-Native $powershell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', $command)
             Log "Claude 공식 설치기 종료 $($answer.Code)"
             Add-UserPathEntry $claudeDirectory
@@ -508,7 +517,7 @@ function Invoke-BrieflarkInstall {
         if ($ghVersionFound) {
             Log "  이미 있어요: GitHub CLI $ghVersionFound (건너뜀)"
         } else {
-
+            Say-InstallProgress 'GitHub CLI'
             $zip = Get-VerifiedFile $GhUrl $GhSha256 "gh_${GhVersion}_windows_amd64.zip"
             $files = Expand-VerifiedZip $zip 'gh'
             $source = Join-Path $files 'bin\gh.exe'
@@ -529,7 +538,7 @@ function Invoke-BrieflarkInstall {
         if ($login.Code -ne 0) {
             Say ''
             Say '브라우저가 열리면 초대받은 GitHub 계정으로 로그인해 주세요.'
-            Confirm-Enter 'Enter를 누르면 브라우저가 열려요.'
+            Confirm-Enter 'Enter를 누르면 브라우저가 열려요'
             & $ghPath auth login --hostname github.com --git-protocol https --web
             if ($LASTEXITCODE -ne 0) {
                 Stop-Install 'GitHub 로그인이 끝나지 않았어요' '브라우저에서 코드 입력·허용을 끝내지 못했을 수 있어요.' '같은 한 줄을 다시 붙여넣어 로그인을 처음부터 해 주세요.'
@@ -592,7 +601,7 @@ function Invoke-BrieflarkInstall {
 
         if (-not $installed) {
             Log "Brieflark 제품 파일: $ProductUrl / $root"
-            Confirm-Enter 'Enter를 누르면 Brieflark를 받아요.'
+            Confirm-Enter 'Enter를 누르면 Brieflark를 받아요'
             $partial = $root + '.installing'
             if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Recurse -Force }
             $rootParent = Split-Path -Parent $root
@@ -796,6 +805,7 @@ function Invoke-BrieflarkInstall {
         $env:BRIEFLARK_SETUP_LAUNCHER = $savedSetupLauncher
         if ($savedEncoding) { try { [Console]::OutputEncoding = $savedEncoding } catch { } }
         $ErrorActionPreference = $savedErrorAction
+        $ProgressPreference = $savedProgress
     }
 }
 
